@@ -1,0 +1,436 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.95in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{float}
+\usepackage{array}
+\usepackage{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=green!45!black,
+  urlcolor=blue!55!black
+}
+
+\graphicspath{{figures/}}
+
+\title{\textbf{Representation Learning on CIFAR-10:\\Autoencoders, Variational Autoencoders, and Zero-Shot Transfer}}
+\author{\textbf{Barekati (404422029)}\\Graduate Course in Neural Networks --- Assignment 3}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report documents our empirical and theoretical investigation of convolutional Autoencoders (AEs) and Variational Autoencoders (VAEs) trained on a strict seen/unseen split of CIFAR-10. Using only the seven seen classes (\texttt{airplane} through \texttt{frog}, $31{,}500$ training and $3{,}500$ validation images), we train comparable deterministic AE ($971{,}971$ parameters) and VAE ($1{,}234{,}243$ parameters) architectures with a $128$-dimensional latent bottleneck. On seen-class pixel reconstruction, the deterministic AE achieves substantially lower validation error ($13.07$ sum of squared errors per image, per-pixel MSE $0.00425$) than the $\beta=1.0$ VAE ($48.30$ SSE, per-pixel MSE $0.01572$, KL $22.50$ nats across $48$ active latent units). When evaluated on held-out zero-shot classification across the three unseen classes (\texttt{horse}, \texttt{ship}, \texttt{truck}; $3{,}000$ images) via a linear Ridge semantic mapper trained solely on seen attributes, the trend reverses: the VAE posterior mean $\mu(x)$ achieves $\mathbf{62.37\%}$ accuracy (Macro F1 $0.6088$) compared to $\mathbf{58.50\%}$ (Macro F1 $0.5677$) for the AE. We analyze this reconstruction-versus-transfer trade-off, inspect prior sampling and latent-walk geometry, review KL-weight and learning-rate scaling in modern perceptual-compression VAEs, and present a Part~III Conditional VAE project exploring style--pose disentanglement, chimera morphing, and unseen-class structural projection.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ==============================================================================
+\section{Part I Summary: Experimental Setup, Models, and Empirical Results}
+\label{sec:part1}
+
+\subsection{Dataset Preparation and Leakage-Free Seen/Unseen Split}
+We download CIFAR-10~\cite{krizhevsky2009cifar} via \texttt{torchvision.datasets.CIFAR10}. Each image is represented as a floating-point tensor of shape $(3, 32, 32)$ ($3{,}072$ scalar inputs) scaled to pixel intensities $[0.0, 1.0]$ via \texttt{ToTensor()}. Keeping pixels in $[0, 1]$ rather than standardizing to zero mean allows both AE and VAE decoders to terminate with a \texttt{Sigmoid} activation and keeps reconstruction errors directly comparable on the $[0, 1]$ scale. During training, we apply only random horizontal flipping ($p=0.5$), avoiding zero-padded random crops whose artificial black borders distort pixel-wise squared error. Validation, latent extraction, and unseen testing use deterministic unaugmented tensors.
+
+To enforce a genuine zero-shot protocol with \texttt{SEED=42}, we partition the $50{,}000$ official training images strictly within the seven seen classes (\texttt{0--6}) using a stratified $90\%/10\%$ split ($4{,}500$ train and $500$ validation images per seen class). The three unseen classes (\texttt{7: horse}, \texttt{8: ship}, \texttt{9: truck}) are completely excluded from AE/VAE training, validation, and Ridge semantic-mapper fitting, and are evaluated solely on the $3{,}000$ unseen images of the official test split ($1{,}000$ per unseen class). Table~\ref{tab:splits} and Figure~\ref{fig:dataset_samples} summarize the exact counts and visual examples.
+
+\begin{table}[H]
+\centering
+\caption{Reproducible CIFAR-10 seen/unseen partition used across all experiments (\texttt{SEED=42}).}
+\label{tab:splits}
+\small
+\begin{tabular}{cllrrrr}
+\toprule
+ID & Class Name & Role & Train (Seen) & Val (Seen) & Test (Seen) & Test (Unseen) \\
+\midrule
+0 & airplane   & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+1 & automobile & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+2 & bird       & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+3 & cat        & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+4 & deer       & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+5 & dog        & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+6 & frog       & Seen (0--6)   & 4{,}500 & 500 & 1{,}000 & 0 \\
+\midrule
+7 & horse      & Unseen (7--9) & 0       & 0   & 0       & 1{,}000 \\
+8 & ship       & Unseen (7--9) & 0       & 0   & 0       & 1{,}000 \\
+9 & truck      & Unseen (7--9) & 0       & 0   & 0       & 1{,}000 \\
+\midrule
+\textbf{Total} & & & \textbf{31{,}500} & \textbf{3{,}500} & \textbf{7{,}000} & \textbf{3{,}000} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{part1_dataset_samples.png}
+\caption{Representative CIFAR-10 examples from the seven seen classes (\texttt{0--6}, blue borders) and three held-out unseen classes (\texttt{7--9}, red borders), paired with sample counts across splits.}
+\label{fig:dataset_samples}
+\end{figure}
+
+\subsection{Configurable Backbone and Training Protocol}
+Both the Vanilla AE (\texttt{ConvAE}) and Variational Autoencoder (\texttt{ConvVAE}) share an identical configurable convolutional backbone: three encoder stages with channel widths $(32, 64, 128)$—each consisting of a stride-$2$ $3\times 3$ convolution followed by a stride-$1$ $3\times 3$ convolution, Batch Normalization, and \texttt{LeakyReLU(0.2)}—which map a $(3, 32, 32)$ input down to a $(128, 4, 4)$ feature tensor ($2{,}048$ flattened features). The AE projects this vector through a single linear layer to $z \in \mathbb{R}^{d}$, whereas the VAE uses two parallel linear heads to output $(\mu, \log\sigma^2) \in \mathbb{R}^{d} \times \mathbb{R}^{d}$ and samples $z = \mu + \sigma \odot \varepsilon$ via the reparameterization trick ($\varepsilon \sim \mathcal{N}(0, I)$). A symmetric decoder expands $z$ back to $(128, 4, 4)$ and applies three nearest-neighbor $2\times$ upsampling stages with double $3\times 3$ convolutions before a final \texttt{Sigmoid} layer. Parameter counts across bottleneck sizes $d \in \{32, 128, 256\}$ are reported in Table~\ref{tab:params}.
+
+\begin{table}[H]
+\centering
+\caption{Parameter counts and bottleneck compression ratios for \texttt{ConvAE} and \texttt{ConvVAE} with \texttt{hidden\_channels=(32, 64, 128)} and $2{,}048$ flattened encoder features.}
+\label{tab:params}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+\texttt{latent\_dim} ($d$) & Ratio ($3072/d$) & AE Params & VAE Params & Extra VAE Head \\
+\midrule
+32  & $96.0\times$ & 578{,}659   & 644{,}227   & 65{,}568 \\
+\textbf{128} (main) & $\mathbf{24.0\times}$ & \textbf{971{,}971} & \textbf{1{,}234{,}243} & \textbf{262{,}272} \\
+256 & $12.0\times$ & 1{,}496{,}387 & 2{,}020{,}931 & 524{,}544 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both main models ($d=128$) are trained for $30$ epochs on an NVIDIA GeForce GTX 1050 GPU using \texttt{AdamW} ($\text{lr}=10^{-3}$, weight decay $10^{-4}$), batch size $128$, and cosine learning-rate annealing down to $10^{-5}$. Following the assignment specification, the reconstruction term $D(x, \hat{x})$ is computed as the sum of squared pixel errors per image averaged over the batch so that it sits on a comparable numerical scale to the summed latent KL divergence:
+\begin{align}
+\mathcal{L}_{\text{AE}} &= \frac{1}{B}\sum_{i=1}^{B}\|x_i - \hat{x}_i\|_2^2, \\
+\mathcal{L}_{\text{VAE}} &= \frac{1}{B}\sum_{i=1}^{B}\left[\|x_i - \hat{x}_i\|_2^2 + \beta(t) \cdot \left(-\frac{1}{2}\sum_{j=1}^{d}\big(1 + \log\sigma_{i,j}^2 - \mu_{i,j}^2 - \sigma_{i,j}^2\big)\right)\right].
+\end{align}
+For the VAE, $\beta(t)$ increases linearly from $0.0$ at Epoch~1 to $\beta = 1.0$ at Epoch~9 (\texttt{warmup\_epochs=8}) and remains at $1.0$ through Epoch~30; best checkpoints are selected strictly after warm-up using the full validation ELBO ($\beta=1.0$).
+
+\subsection{Reconstruction, Prior Sampling, and Latent-Walk Observations}
+Figure~\ref{fig:ae_curves_recons} shows the Vanilla AE learning curves and reconstructions on eight fixed validation images spanning all seven seen classes. Training and validation SSE decline smoothly from $54.25/41.54$ at Epoch~1 to $13.48/13.07$ at Epoch~30 (per-pixel MSE $0.00425$) with no sign of overfitting. Figure~\ref{fig:vae_curves_samples} displays the VAE training dynamics alongside reconstructions and standard normal prior samples ($z \sim \mathcal{N}(0, I)$). During warm-up, validation KL drops rapidly from $775.94$ nats at Epoch~1 ($\beta=0$, $128/128$ active units) to $23.55$ nats at Epoch~9 ($\beta=1.0$, $66/128$ active units), while validation reconstruction rises from $42.70$ to $52.22$ before settling at $48.30$ SSE with $22.50$ nats of KL ($48/128$ active units with $\text{Var}(\mu_j) > 0.01$) at the best checkpoint (Epoch~27, full ELBO $70.79$).
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{\textwidth}
+  \centering
+  \includegraphics[width=0.92\textwidth]{part1_ae_training_curves.png}
+\end{subfigure}
+\vspace{4pt}
+\begin{subfigure}{\textwidth}
+  \centering
+  \includegraphics[width=0.95\textwidth]{part1_ae_reconstructions.png}
+\end{subfigure}
+\caption{Vanilla AE training and validation SSE/MSE curves (top) and reconstructions on eight fixed seen-class validation images (bottom).}
+\label{fig:ae_curves_recons}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{\textwidth}
+  \centering
+  \includegraphics[width=\textwidth]{part1_vae_training_curves.png}
+\end{subfigure}
+\vspace{4pt}
+\begin{subfigure}{\textwidth}
+  \centering
+  \includegraphics[width=0.95\textwidth]{part1_vae_reconstructions_and_samples.png}
+\end{subfigure}
+\caption{VAE training curves separating reconstruction SSE and KL divergence during $\beta$ warm-up (top), paired with VAE reconstructions on the same eight images and prior samples $z \sim \mathcal{N}(0,I)$ decoded by the VAE versus the unregularized AE (bottom).}
+\label{fig:vae_curves_samples}
+\end{figure}
+
+Figure~\ref{fig:latent_walks} compares 9-step linear interpolation paths between a seen validation \texttt{airplane} ($t=0$) and \texttt{automobile} ($t=1$) for both models, together with 1D latent coordinate traversals ($\pm 3\sigma$). While the AE preserves crisp endpoints, its intermediate codes ($t\in [0.375, 0.625]$) produce translucent double-exposure overlays, and single-coordinate perturbations along the top-variance AE axes (\texttt{dim 13, 80, 33}) leave the image almost unchanged. In contrast, the VAE interpolation is softer overall yet transitions more cohesively in object orientation and sky-to-road palette, and perturbations along the highest-KL VAE axes (\texttt{dim 123} KL=2.39, \texttt{dim 120} KL=1.74, \texttt{dim 78} KL=1.64) yield clear semantic shifts in background color, horizon brightness, and foreground silhouette strength.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.96\textwidth]{part1_vae_vs_ae_latent_walk.png}
+\caption{Side-by-side 9-step linear interpolation between \texttt{airplane} and \texttt{automobile} in AE and VAE latent spaces (rows 1--2), followed by 1D coordinate traversals along the three highest-KL dimensions of the VAE (rows 3--5).}
+\label{fig:latent_walks}
+\end{figure}
+
+\subsection{Attribute-Based Zero-Shot Classification Results}
+To evaluate zero-shot transfer without using any unseen labels during training, we define a 16-attribute semantic matrix covering living-vs-vehicle identity, anatomy, habitat, surface texture, and coarse shape (Table~\ref{tab:attributes}). For each model, we extract deterministic latent vectors ($z$ for AE, $\mu(x)$ for VAE, averaged with horizontal flip TTA) and fit a \texttt{StandardScaler + Ridge} linear regressor strictly on the $31{,}500$ seen training samples. The regularization weight $\alpha=10.0$ is selected purely via seen-class validation attribute $R^2$ ($0.2686$ for AE, $0.3460$ for VAE). At test time, each unseen test image (\texttt{horse}, \texttt{ship}, \texttt{truck}) is mapped into $\mathbb{R}^{16}$ and assigned to the unseen prototype with maximum cosine similarity.
+
+\begin{table}[H]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\caption{Hand-designed 16-attribute semantic representation for CIFAR-10 seen (\texttt{0--6}) and unseen (\texttt{7--9}) classes.}
+\label{tab:attributes}
+\begin{tabular}{lcccccccccccccccc}
+\toprule
+Class & \rotatebox{65}{animal} & \rotatebox{65}{vehicle} & \rotatebox{65}{4-legged} & \rotatebox{65}{hooved} & \rotatebox{65}{wings} & \rotatebox{65}{wheels} & \rotatebox{65}{large} & \rotatebox{65}{sky} & \rotatebox{65}{water} & \rotatebox{65}{grass} & \rotatebox{65}{road} & \rotatebox{65}{metallic} & \rotatebox{65}{fur/skin} & \rotatebox{65}{boxy} & \rotatebox{65}{hull/body} & \rotatebox{65}{domestic} \\
+\midrule
+0: airplane   & 0 & 1 & 0 & 0 & 1 & 0.2 & 1 & 1 & 0 & 0 & 0 & 1 & 0 & 0 & 1 & 0 \\
+1: automobile & 0 & 1 & 0 & 0 & 0 & 1 & 0.5 & 0 & 0 & 0 & 1 & 1 & 0 & 0.4 & 0.3 & 0 \\
+2: bird       & 1 & 0 & 0 & 0 & 1 & 0 & 0 & 1 & 0.2 & 0.4 & 0 & 0 & 1 & 0 & 0 & 0 \\
+3: cat        & 1 & 0 & 1 & 0 & 0 & 0 & 0 & 0 & 0 & 0.3 & 0 & 0 & 1 & 0 & 0 & 1 \\
+4: deer       & 1 & 0 & 1 & 1 & 0 & 0 & 0.8 & 0 & 0 & 1 & 0 & 0 & 1 & 0 & 0.4 & 0 \\
+5: dog        & 1 & 0 & 1 & 0 & 0 & 0 & 0.2 & 0 & 0 & 0.4 & 0 & 0 & 1 & 0 & 0 & 1 \\
+6: frog       & 1 & 0 & 1 & 0 & 0 & 0 & 0 & 0 & 0.6 & 0.7 & 0 & 0 & 1 & 0 & 0 & 0 \\
+\midrule
+7: horse (U)  & 1 & 0 & 1 & 1 & 0 & 0 & 1 & 0 & 0 & 1 & 0 & 0 & 1 & 0 & 0.5 & 0.5 \\
+8: ship (U)   & 0 & 1 & 0 & 0 & 0 & 0 & 1 & 0.3 & 1 & 0 & 0 & 1 & 0 & 0.4 & 1 & 0 \\
+9: truck (U)  & 0 & 1 & 0 & 0 & 0 & 1 & 1 & 0 & 0 & 0 & 1 & 1 & 0 & 1 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:zsl_metrics} and Figures~\ref{fig:ae_zsl}--\ref{fig:vae_zsl} report the complete zero-shot evaluation results, and Table~\ref{tab:part1_final} summarizes Part~I side-by-side.
+
+\begin{table}[H]
+\centering
+\caption{Zero-shot classification performance on the $3{,}000$ unseen test images (\texttt{horse}, \texttt{ship}, \texttt{truck}; random chance $= 33.33\%$) using \texttt{StandardScaler + Ridge($\alpha=10.0$)}.}
+\label{tab:zsl_metrics}
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lccccccc}
+\toprule
+Model & Seen $R^2$ & Seen Acc & Unseen Acc & Macro F1 & \texttt{horse} P/R/F1 & \texttt{ship} P/R/F1 & \texttt{truck} P/R/F1 \\
+\midrule
+Vanilla AE & 0.2686 & 38.11\% & 58.50\% & 0.5677 & 54.4/88.4/67.4\% & 62.7/39.0/48.1\% & 63.8/48.1/54.8\% \\
+VAE ($\mu$) & \textbf{0.3460} & \textbf{44.09\%} & \textbf{62.37\%} & \textbf{0.6088} & \textbf{58.5/89.7/70.8\%} & \textbf{72.3/41.7/52.9\%} & 62.6/\textbf{55.7/58.9\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{part1_ae_zsl_confusion.png}
+\caption{Vanilla AE unseen-class confusion matrix (left) and comparison between true unseen class attributes and mean predicted attribute profiles (right).}
+\label{fig:ae_zsl}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{part1_vae_zsl_confusion_comparison.png}
+\caption{VAE ($\mu$) unseen-class confusion matrix (left) and per-class F1 / overall accuracy comparison against the Vanilla AE (right).}
+\label{fig:vae_zsl}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Part I final summary table comparing the Vanilla AE and VAE ($d=128$, $30$ epochs).}
+\label{tab:part1_final}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrl>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{3.4cm}}
+\toprule
+Model & $d$ & Best Val Obj. & Unseen Acc & Main Reconstruction Observation & Main Latent-Walk Observation \\
+\midrule
+Vanilla AE & 128 & 13.07 SSE (Ep. 30) & 58.50\% & Preserves crisp shapes \& colors; blurs fine textures. Prior $z\sim\mathcal{N}(0,I)$ decodes to grid noise. & Sharp endpoints, but midpoints show translucent double-exposure; 1D coordinate sweeps barely move image. \\
+VAE & 128 & 70.79 ELBO (Ep. 27) & \textbf{62.37\%} & Much blurrier reconstructions ($48.30$ SSE, $48/128$ active dims), yet prior samples look like coherent coarse scenes. & Softer overall, but smoother transition without ghosting; top KL axes control interpretable color/contrast shifts. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ==============================================================================
+\section{Part II-A: Theoretical Analysis of Observed Experimental Results}
+\label{sec:part2a}
+
+\subsection{AE vs.\ VAE Representations}
+A deterministic autoencoder learns an encoder $E_\phi(x)=z$ and decoder $D_\theta(z)=\hat{x}$ solely by minimizing reconstruction loss $\mathbb{E}_{p_{\text{data}}(x)}[\|x - D_\theta(E_\phi(x))\|_2^2]$. Because no constraint is placed on the aggregate distribution of encoded vectors $q(z) = \int \delta(z - E_\phi(x))\,p_{\text{data}}(x)\,dx$, any invertible warping of the latent space gives the exact same reconstruction score: the encoder is free to place images onto thin, irregular clusters, scatter them far from the origin, or leave wide empty voids between categories as long as the decoder memorizes how to invert those specific coordinates.
+
+By contrast, a Variational Autoencoder~\cite{kingma2014auto} formulates representation learning as approximate Bayesian inference in a latent generative model $p_\theta(x, z) = p(z)p_\theta(x \mid z)$ with $p(z)=\mathcal{N}(0, I)$. Maximizing the Evidence Lower Bound (ELBO) is equivalent to minimizing
+\begin{equation}
+\mathcal{L}_{\text{VAE}}(\theta, \phi; x) = \mathbb{E}_{q_\phi(z\mid x)}\big[-\log p_\theta(x \mid z)\big] + \beta\, D_{\text{KL}}\big(q_\phi(z\mid x)\,\|\,p(z)\big).
+\end{equation}
+Under an isotropic Gaussian observation likelihood $p_\theta(x\mid z)=\mathcal{N}(D_\theta(z), \sigma_{\text{obs}}^2 I)$, the negative log-likelihood reduces to scaled squared reconstruction error, while the KL term pulls every per-sample posterior $q_\phi(z\mid x)=\mathcal{N}(\mu(x), \operatorname{diag}(\sigma^2(x)))$ toward the unit Gaussian prior. At the same time, sampling $z = \mu(x) + \sigma(x) \odot \varepsilon$ forces the decoder to produce plausible outputs across entire neighborhoods around each $\mu(x)$ rather than isolated points. In our run, this trade-off appears directly in the active-unit count: while the AE spreads energy across all $128$ coordinates arbitrarily, the VAE prunes redundant directions down to $48$ active units ($\text{Var}(\mu_j) > 0.01$) and keeps total KL bounded at $22.50$ nats.
+
+\subsection{Why the AE Reconstructed More Sharply (and Why That Is Not Universal)}
+In our experiment, the Vanilla AE outperformed the VAE in pixel reconstruction error by roughly $3.7\times$ ($13.07$ vs.\ $48.30$ SSE; Table~\ref{tab:part1_final}). Visually (Figures~\ref{fig:ae_curves_recons} and~\ref{fig:vae_curves_samples}), the AE kept airplane wings, car windows, and cat markings relatively crisp (\texttt{cat} SSE $6.8$, \texttt{automobile} SSE $9.0$), whereas the VAE blurred images into smooth color washes (\texttt{airplane} SSE $78.8$, \texttt{deer} SSE $31.9$). Even the AE, however, lost fine textures like deer antlers against foliage (\texttt{SSE=18.1}) because Euclidean pixel loss averages over uncertain high-frequency spatial variations.
+
+The VAE's additional blurriness stems from two factors in our setup. First, using unscaled $\beta=1.0$ with summed squared pixel error corresponds implicitly to a fixed observation variance of $\sigma_{\text{obs}}^2 = 0.5$ ($\frac{1}{2\sigma_{\text{obs}}^2} = 1$), which makes the KL penalty quite heavy relative to subtle pixel residuals on $32\times 32$ natural images. To keep KL around $22.5$ nats, the encoder adds posterior noise $\sigma(x)$ and collapses $80$ of the $128$ latent channels toward $\mathcal{N}(0, 1)$, restricting fine-detail bandwidth. Second, pixel-wise $L_2$ reconstruction combined with sampling uncertainty causes the decoder to predict the conditional mean over nearby plausible textures, smoothing edges further.
+
+Importantly, sharper AE reconstructions are \emph{not} a universal rule across all autoencoders. If an AE uses a very tight bottleneck (e.g., $d=8$), heavy weight decay, or insufficient capacity while a VAE uses a small KL weight (such as $\beta \ll 1$), a perceptual/adversarial loss (Section~\ref{sec:part2b}), or a more expressive decoder, the VAE can match or exceed the AE in perceptual sharpness. Reconstruction fidelity therefore depends jointly on likelihood choice, KL scaling, bottleneck width, and decoder capacity.
+
+\subsection{Latent Geometry, Interpolation, and Weakly Supported Regions}
+When we walk along a straight line $z(t) = (1-t)z_A + t z_B$ between two distinct classes (\texttt{airplane} and \texttt{automobile}, Figure~\ref{fig:latent_walks}), the AE and VAE behave differently because of how their latent spaces are packed. In the unregularized AE, encoded training examples do not have to fill a convex ball; the linear midpoint $t=0.500$ passes through a weakly supported region between the airplane and automobile clusters where the decoder never received training supervision. Consequently, the AE produces a ghosted overlap where wings and car body coexist faintly on a washed-out cyan-gray patch. Furthermore, because nothing encourages coordinate alignment in an AE, perturbing single high-variance coordinates (\texttt{dim 13, 80, 33}) barely changes the decoded image—semantic factors are distributed obliquely across many dimensions.
+
+In the VAE, the KL penalty packs posterior clouds densely near the origin under $\mathcal{N}(0, I)$, and sampling during training trains the decoder on overlapping neighborhoods rather than sparse points. Thus, the linear path stays closer to populated regions of the prior, yielding a gradual transition in silhouette tilt and sky-to-road color without double-exposure ghosts—even though the reconstructions remain noticeably blurry. Moreover, because the diagonal KL penalty factorizes across coordinates ($\sum_j D_{\text{KL}}(q(z_j|x)\|p(z_j))$), the highest-KL coordinates align much more cleanly with distinct global factors: in Figure~\ref{fig:latent_walks}, \texttt{dim 123} (KL $= 2.39$ nats) shifts sky blue to forest green, \texttt{dim 120} (KL $= 1.74$) shifts vertical horizon lighting, and \texttt{dim 78} (KL $= 1.64$) modulates foreground contrast. Note that linear interpolation in high dimensions ($d=128$) still passes slightly closer to the origin than typical spherical shells ($\|z\| \approx \sqrt{d}$), which explains why midpoint contrast looks slightly subdued compared to endpoints.
+
+\subsection{Prior Sampling: Why \texorpdfstring{$z \sim \mathcal{N}(0,I)$}{z ~ N(0,I)} Works for VAEs Only}
+Sampling $z \sim \mathcal{N}(0, I)$ and passing it through the decoder assumes that the aggregated posterior $q(z) = \frac{1}{N}\sum_{i=1}^{N} q_\phi(z \mid x_i)$ approximately matches the standard normal prior $p(z)$. In a VAE, minimizing the KL term directly encourages $q_\phi(z\mid x)$ to stay inside the high-probability region of $\mathcal{N}(0, I)$. Figure~\ref{fig:vae_curves_samples} (Row~3) confirms this empirically: all eight random Gaussian draws produce coherent, smooth CIFAR-10-like scenes (blue skies, horizon bands, dark central blobs on grass or road). When we pass the \emph{exact same} eight Gaussian vectors through the Vanilla AE decoder (Row~4), every output collapses into repetitive greenish-gray checkerboard noise. Without KL regularization, the AE's occupied latent codes live far from $\mathcal{N}(0, I)$ in an arbitrary scale and geometry, so sampling from $\mathcal{N}(0, I)$ queries regions of latent space the AE decoder has never seen.
+
+\subsection{Zero-Shot Classification Performance: Why Blurrier VAE Features Won}
+On the surface, one might expect the sharper Vanilla AE to carry richer visual information and therefore achieve higher zero-shot accuracy. Empirically, the opposite occurred (Table~\ref{tab:zsl_metrics}): the VAE posterior mean $\mu(x)$ reached $\mathbf{62.37\%}$ unseen accuracy (Macro F1 $0.6088$) versus $\mathbf{58.50\%}$ (Macro F1 $0.5677$) for the AE, while also achieving higher seen-validation attribute $R^2$ ($0.3460$ vs.\ $0.2686$).
+
+Understanding why requires examining what the Ridge semantic mapper actually learns. Neither the AE nor the VAE was trained with class labels; both learned representations purely to minimize pixel reconstruction loss. In an unregularized AE, achieving low SSE ($13.07$) allows the encoder to spend many latent coordinates preserving fine pixel-specific details (exact background texture, local contrast, sharp edges) in non-linear ways that help pixel copying but do not separate semantic categories cleanly for a linear Ridge probe. By contrast, the VAE's KL bottleneck suppresses noisy high-frequency memorization and forces the $48$ active posterior dimensions of $\mu(x)$ to encode smooth, global structural regularities (sky vs.\ grass vs.\ road layout, centered animal vs.\ wide vehicle silhouette) more linearly.
+
+Looking closely at the confusion matrices and predicted attribute profiles (Figures~\ref{fig:ae_zsl} and~\ref{fig:vae_zsl}) reveals clear semantic patterns:
+\begin{itemize}
+  \item \textbf{Strong \texttt{horse} recall ($88.4\%$ AE, $89.7\%$ VAE):} Seen four-legged animals—especially \texttt{deer} (which shares \texttt{four\_legged}, \texttt{hooved\_herbivore}, \texttt{large\_scale}, and \texttt{grass\_land\_habitat}) along with \texttt{cat}, \texttt{dog}, and \texttt{frog}—strongly train the linear mapper to predict \texttt{living\_animal} ($\approx 0.76$) and \texttt{organic\_fur\_skin} ($\approx 0.76$) on horses.
+  \item \textbf{Why \texttt{ship} and \texttt{truck} leak into \texttt{horse} ($389$ ships and $351$ trucks in AE; $311$ and $325$ in VAE):} Among the seven seen classes, \texttt{water\_environment} appears only in \texttt{frog} ($0.6$) and \texttt{bird} ($0.2$). As a result, Figure~\ref{fig:ae_zsl} shows that \texttt{ship} receives almost zero predicted \texttt{water\_environment} ($0.058$) and instead receives high \texttt{sky\_background} ($0.457$, learned from \texttt{airplane} and \texttt{bird}). Similarly, outdoor lighting and natural colors give ambiguous \texttt{ship} and \texttt{truck} images substantial \texttt{living\_animal} leakage ($\approx 0.37$--$0.42$), pulling them toward \texttt{horse}.
+  \item \textbf{Where VAE improved most:} The VAE improved \texttt{truck} recall from $48.1\%$ to $55.7\%$ and raised \texttt{ship} precision from $62.7\%$ to $72.3\%$ because its smoother global latents separated wheeled road silhouettes (\texttt{automobile} $\to$ \texttt{truck}) and wide horizon vessels (\texttt{airplane}/\texttt{ship}) more cleanly from animals.
+\end{itemize}
+Notice also that this protocol is zero-shot with respect to \emph{target class labels} (\texttt{horse}, \texttt{ship}, \texttt{truck} never appear in training), yet it is not learning from zero information: the hand-designed 16-attribute matrix supplies side information connecting seen concepts (\texttt{deer}, \texttt{automobile}, \texttt{airplane}) to unseen concepts, and low-level visual primitives (edges, skies, grass, wheels) are shared across all ten CIFAR-10 categories.
+
+\subsection{Experimental Limitations}
+Several methodological constraints bound our conclusions:
+\begin{enumerate}
+  \item \textbf{Low resolution and class count:} At $32\times 32$ pixels, diagnostic cues such as ship rigging, truck cabs, and horse hooves are only a few pixels wide, and evaluating across just three unseen classes gives a $33.3\%$ random baseline rather than a fine-grained open-world benchmark.
+  \item \textbf{Subjectivity of hand-designed attributes:} Our 16 attributes reflect human semantic knowledge rather than strictly visual cues present in seen classes. For instance, the attribute \texttt{water\_environment} was sparsely represented among seen classes (\texttt{frog} and \texttt{bird}), leaving the mapper unable to recognize ocean scenes in \texttt{ship}.
+  \item \textbf{Linear semantic mapping and unsupervised objective:} Ridge regression can only read out linear combinations of latent coordinates, yet reconstruction training has no guarantee of making semantic attributes linearly separable. Modern zero-shot systems (such as CLIP-style contrastive vision--language models) train jointly on hundreds of millions of image--text pairs using large encoders (ResNets or Vision Transformers) and dense text embeddings rather than reconstructing raw pixels on seven classes with a $1$M-parameter CNN.
+\end{enumerate}
+
+% ==============================================================================
+\section{Part II-B: KL/Reconstruction Trade-Offs and Modern VAEs}
+\label{sec:part2b}
+
+\subsection{Reconstruction--KL Trade-Off and Posterior Collapse}
+In a $\beta$-weighted VAE objective $\mathcal{L} = D(x, \hat{x}) + \beta D_{\text{KL}}(q_\phi(z\mid x)\,\|\,p(z))$, the hyperparameter $\beta$ controls the rate--distortion trade-off between pixel fidelity (distortion) and latent compression toward the prior (rate). Setting $\beta$ too small ($\beta \to 0$) removes regularization pressure: the encoder shrinks posterior variance $\sigma(x) \to 0$ and scatters $\mu(x)$ freely to minimize reconstruction error—exactly what occurred at Epoch~1 of our warm-up ($\beta=0$), where validation KL exploded to $775.94$ nats. The model essentially reverts to a deterministic AE and loses smooth prior sampleability.
+
+Conversely, setting $\beta$ too large forces $q_\phi(z\mid x) \approx \mathcal{N}(0, I)$ regardless of the input $x$, causing reconstructions to degrade toward blurry dataset averages or triggering \textbf{posterior collapse}, where $D_{\text{KL}}(q_\phi(z\mid x)\,\|\,p(z)) \to 0$ and the decoder ignores $z$ entirely. Bowman et al.~\cite{bowman2016generating} famously documented posterior collapse when training RNN-based VAEs for text: because a powerful autoregressive LSTM decoder could predict tokens from local word history alone, the optimizer found it easier to set $q_\phi(z\mid x) = p(z)$ early in training ($D_{\text{KL}}=0$) than to learn a useful global code. Their proposed fix—\textbf{KL cost annealing} (slowly warming $\beta$ up from $0$ to $1$) combined with decoder weakening (word dropout)—allows the encoder to structure informative latent representations before full KL regularization takes effect. Our CIFAR-10 VAE follows this exact principle: warming $\beta$ from $0$ to $1$ over eight epochs stabilized KL at $22.50$ nats across $48$ active dimensions without collapsing to zero.
+
+\subsection{Compact Vectors vs.\ Spatial Latent Maps in Modern Generative Models}
+Classical VAEs~\cite{kingma2014auto,higgins2017beta} compress each input into a single 1D vector $z \in \mathbb{R}^{d}$ (like our $128$-d vector), which works well for low-resolution images or representation probing but creates a severe spatial bottleneck at high resolutions ($256\times 256$ or $512\times 512$): flattening an entire scene into one global vector discards fine local geometry needed for photorealistic synthesis.
+
+In modern high-resolution generative pipelines—most notably Latent Diffusion Models (LDMs) and Stable Diffusion~\cite{rombach2022ldm}—the KL-regularized autoencoder (\texttt{AutoencoderKL}) serves specifically as a \emph{perceptual compression} stage rather than a standalone single-step generator. Instead of flattening to a 1D vector, its fully convolutional encoder preserves 2D spatial topology, downsampling an image of size $H \times W \times 3$ by a factor $f$ (commonly $f=8$) into a \textbf{spatial latent feature map} $z \in \mathbb{R}^{c \times (H/f) \times (W/f)}$. For example, as documented in the official CompVis LDM configs and Hugging Face \texttt{diffusers}~\cite{rombach2022ldm,diffusers_autoencoderkl}, a $256\times 256$ image compresses to a $4\times 32\times 32$ latent tensor (\texttt{autoencoder\_kl\_32x32x4}), and a $512\times 512$ Stable Diffusion image compresses to a $4\times 64\times 64$ latent tensor ($4{,}096$--$16{,}384$ spatial latent values). A diffusion U-Net then models the distribution over this spatial latent grid, and the VAE decoder maps generated latents back to pixels.
+
+\subsection{Why KL Weights Differ by Six Orders of Magnitude Across Settings}
+Across the VAE literature, effective KL weights span more than six orders of magnitude depending on the model's downstream role and reconstruction loss formulation:
+\begin{itemize}
+  \item \textbf{Conventional / Disentangled Vector VAEs ($\beta \ge 1$):} In Kingma \& Welling~\cite{kingma2014auto} and our CIFAR-10 VAE, the standard ELBO fixes $\beta = 1.0$ so that $z \sim \mathcal{N}(0, I)$ can be sampled directly without an auxiliary prior model. In $\beta$-VAE~\cite{higgins2017beta}, Higgins et al.\ intentionally increase $\beta > 1$ (e.g., $\beta \in [4, 250]$ depending on dataset and normalized pixel/Bernoulli loss scale) to enforce tighter information bottlenecks that isolate independent generative factors in single coordinates.
+  \item \textbf{Modern Perceptual-Compression VAEs ($\texttt{kl\_weight} = 10^{-6}$):} In the official CompVis \texttt{latent-diffusion} configurations (\texttt{autoencoder\_kl\_32x32x4.yaml} and \texttt{64x64x3.yaml})~\cite{compvis_ldm_repo,rombach2022ldm}, the KL term inside \texttt{LPIPSWithDiscriminator} uses $\texttt{kl\_weight} = \mathbf{1.0 \times 10^{-6}}$. Here, the KL penalty is six orders of magnitude smaller for three concrete reasons: (1)~the autoencoder is not required to map $q(z)$ tightly to $\mathcal{N}(0, I)$ for direct sampling, because a separate diffusion U-Net learns the actual latent density afterward (and \texttt{diffusers} rescales latents by a constant factor such as $0.18215$ to normalize variance~\cite{diffusers_autoencoderkl}); (2)~preserving crisp local textures for photorealistic reconstruction dominates the objective, combining L1 pixel loss, perceptual LPIPS loss, and a PatchGAN adversarial discriminator; and (3)~spatial latent grids contain thousands of elements ($4\times 64\times 64 = 16{,}384$ dims), so even a tiny $\texttt{kl\_weight}=10^{-6}$ suffices to prevent unbounded latent drift or extreme variance spikes without blurring details.
+\end{itemize}
+
+\subsection{Learning-Rate Choices Across VAE Settings}
+Just as KL weights depend on objective scaling and role, learning rates cannot be chosen from the dataset name alone; they depend on optimizer dynamics, loss normalization (summed vs.\ pixel-averaged losses), batch size, architectural normalization layers, and hardware scaling. Table~\ref{tab:lr_comparison} summarizes verified training setups across diverse settings.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{Comparison of KL weights, optimizers, and learning rates across conventional and modern VAE settings.}
+\label{tab:lr_comparison}
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}p{2.8cm}}
+\toprule
+Setting & Dataset / Res. & Architecture & KL Weight & Optimizer & Learning Rate (Source) \\
+\midrule
+Original VAE & MNIST / Frey ($28\times 28$) & MLP encoder/decoder, Gaussian/Bernoulli ELBO & $\beta = 1.0$ & Adagrad & $\{0.01, 0.02, 0.1\}$~\cite{kingma2014auto} \\
+$\beta$-VAE & dSprites / CelebA ($64\times 64$) & Conv encoder/decoder, disentanglement & $\beta \in [4, 250]$ & Adam & $10^{-4}$--$5\times 10^{-4}$~\cite{higgins2017beta} \\
+\textbf{Ours (Part~I)} & CIFAR-10 ($32\times 32$) & Conv VAE ($d=128$, BatchNorm, SSE loss) & $\beta: 0 \to 1.0$ & AdamW + Cosine & $10^{-3} \to 10^{-5}$ (this run) \\
+LDM First-Stage VAE & OpenImages / ImageNet ($256\times 256$) & \texttt{AutoencoderKL} ($f=8$, $4\times 32\times 32$, LPIPS+GAN) & $\texttt{kl\_weight} = 10^{-6}$ & Adam (Lightning scaled) & $\texttt{base\_lr}=4.5\times 10^{-6}$ $\times$ global batch~\cite{compvis_ldm_repo,rombach2022ldm} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Notice how revealing this comparison is: in the original 2013 VAE paper~\cite{kingma2014auto} (prior to Adam), Adagrad stepsizes were $0.01$--$0.1$. Modern small-image convolutional VAEs with Batch Normalization and Adam/AdamW typically use $10^{-4}$--$10^{-3}$, though summed SSE gradients across $3{,}072$ pixels are roughly $3{,}072\times$ larger in raw magnitude than pixel-averaged MSE gradients (which Adam normalizes per-parameter via adaptive second moments, yet warm-up and weight decay remain critical). Meanwhile, CompVis LDM~\cite{compvis_ldm_repo} specifies a tiny $\texttt{base\_learning\_rate} = 4.5\times 10^{-6}$ multiplied automatically by $\text{batch\_size} \times \text{num\_gpus} \times \text{grad\_accum}$ (for instance, yielding $\sim 1.44\times 10^{-4}$ at an effective batch size of $32$) alongside a $50{,}000$-step discriminator warm-up (\texttt{disc\_start: 50001}) to keep GAN and LPIPS training stable on high-resolution images. Thus, choosing a learning rate requires matching the loss scale, effective batch size, normalization layers, and adversarial/perceptual training schedule—never the dataset name alone.
+
+% ==============================================================================
+\section{Part III: Conditional VAE Chimera Morphing \& Unseen Structural Projection}
+\label{sec:part3}
+
+\subsection{Motivation and Architecture}
+In Part~I, the unconditional VAE packed both \emph{object identity} (what class an image depicts) and \emph{visual style} (background color, lighting, pose, scale) into one shared latent vector. For Part~III, we designed a \textbf{Conditional Variational Autoencoder (\texttt{ConvCVAE})} trained strictly on the seven seen classes (\texttt{0--6}) to study whether supplying class identity explicitly via a one-hot vector $y \in \Delta^6$ encourages the latent code $z$ to specialize in class-agnostic style and pose.
+
+To prevent $y$ from being drowned out by a wide bottleneck, we use a compact latent dimension $d=24$, project $y$ through a learned $32$-dimensional linear class embedding (\texttt{cond\_proj}), and feed that embedding into both the encoder (spatially broadcast across the $32\times 32$ input channels) and the decoder (concatenated with $z \in \mathbb{R}^{24}$). We train \texttt{ConvCVAE} ($670{,}067$ parameters) for $30$ epochs with \texttt{AdamW} ($\text{lr}=10^{-3}$), cosine annealing, and a $6$-epoch linear warm-up to $\beta=0.25$—using a smaller KL weight than Part~I ($0.25$ vs.\ $1.0$) to improve reconstruction sharpness while preserving smooth sampling.
+
+\subsection{Conditional Generation, Disentanglement Probe, and Chimera Morphing}
+\texttt{ConvCVAE} achieves a best validation reconstruction SSE of $\mathbf{40.66}$ (KL $= 38.13$ nats, $\beta$-ELBO $= 50.19$) at Epoch~27, improving pixel reconstruction over the $\beta=1.0$ unconditional VAE ($48.30$ SSE). Figure~\ref{fig:part3_samples} shows the training curves alongside a $7\times 8$ shared-noise sampling grid where each column fixes one random draw $z \sim \mathcal{N}(0,I)$ and sweeps the condition $y$ across all seven seen classes. Down each column, global lighting and background layout remain coherent (\texttt{z\#1} dark night/indoor tone, \texttt{z\#3} green-yellow outdoor tint, \texttt{z\#7} warm orange hue) while subtle foreground shape and color cues shift with the class label.
+
+To measure disentanglement quantitatively, we ran two probes (Table~\ref{tab:part3_metrics}):
+\begin{enumerate}
+  \item \textbf{Latent class-leakage probe:} Training a linear logistic classifier on frozen seen-class latent codes shows that linear 7-class accuracy drops substantially from $\mathbf{48.69\%}$ on unconditional VAE $\mu(x)$ down to $\mathbf{30.34\%}$ on CVAE $z(x)$ (random chance $= 14.29\%$), confirming that the CVAE offloads a large share of class-discriminative information from $z$ into the explicit condition $y$.
+  \item \textbf{Conditional sample consistency:} An independent 3-layer CNN classifier trained on real seen images ($62.40\%$ validation accuracy) classifies $700$ random conditional CVAE draws ($100$ per seen class) at $\mathbf{22.00\%}$ accuracy—above random chance ($14.29\%$), yet noticeably below real validation images.
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\caption{Part III comparison between the Part~I unconditional VAE and the Part~III Conditional VAE (\texttt{ConvCVAE}).}
+\label{tab:part3_metrics}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrr>{\raggedright\arraybackslash}p{4.8cm}}
+\toprule
+Metric & Unconditional VAE & Conditional CVAE & Interpretation \\
+\midrule
+Parameters & 1{,}234{,}243 & 670{,}067 & Compact $24$-d style bottleneck \\
+KL Weight $\beta$ & 1.00 & 0.25 & Lower $\beta$ favors sharper details \\
+Best Val Recon SSE & 48.30 & \textbf{40.66} & 15.8\% lower reconstruction error \\
+Best Val KL (nats) & 22.50 & 38.13 & Tight $24$-d $z$ holds $\sim 1.59$ nats/dim \\
+Linear Class-Probe Acc on $z$ & 48.69\% & \textbf{30.34\%} & Class info offloaded from $z$ to $y$ \\
+CNN Evaluator Val / Sample Acc & 62.40\% / --- & 62.40\% / 22.00\% & Above $14.3\%$ chance; limited by blur \& pose leakage \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{part3_cvae_training_and_samples.png}
+\caption{Part~III \texttt{ConvCVAE} training curves (left) and shared-noise conditional sampling grid (right), decoding eight fixed prior vectors $z_1\dots z_8 \sim \mathcal{N}(0,I)$ across all seven seen classes.}
+\label{fig:part3_samples}
+\end{figure}
+
+Figure~\ref{fig:part3_chimera} presents the ``Same Style/Background Latent $z$, All 7 Class Conditioners'' Chimera Matrix: five real seen validation images are encoded with their true class labels and then decoded across all seven seen conditions. Condition changes alter color and silhouette cues---for example, \texttt{Src: deer} transforms into a blue horizontal car-like shape under $\to\texttt{automobile}$ while remaining green-brown under $\to\texttt{deer}$/$\to\texttt{bird}$, and \texttt{Src: bird} shifts toward metallic dark-red under $\to\texttt{automobile}$. At the same time, strong pose geometry (such as the diagonal airplane wings in row~1) persists across columns. Figure~\ref{fig:part3_morph_unseen} (top three rows) isolates \texttt{Fix z, Morph y} (changing foreground tint/class while preserving the tan backdrop), \texttt{Fix y, Morph z} (smoothly rotating background from tan to sky-blue), and \texttt{Joint Morph (z \& y)} (an animated 56-frame loop is saved alongside the notebook in \texttt{figures/part3\_cvae\_morph\_demo.gif}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{part3_cvae_style_pose_matrix.png}
+\caption{Part~III Chimera Matrix: each row encodes a seen validation image once and decodes its latent code $z$ under every seen class label (\texttt{0--6}). Green borders mark the true source condition.}
+\label{fig:part3_chimera}
+\end{figure}
+
+\subsection{Unseen-Class Structural Projection \& Honest Reflection}
+As a final experiment (Figure~\ref{fig:part3_morph_unseen}, bottom), we fed all $3{,}000$ held-out \textbf{unseen} test images (\texttt{horse}, \texttt{ship}, \texttt{truck}) through the CVAE encoder using a neutral uniform label vector $y_{\text{neutral}} = \frac{1}{7}\mathbf{1}$ (supplying zero ground-truth label information) and decoded them under each of the seven seen class conditioners to measure which seen prior yields the lowest reconstruction SSE (Table~\ref{tab:part3_unseen_sse}).
+
+\begin{table}[H]
+\centering
+\small
+\caption{Mean reconstruction SSE across all $3{,}000$ unseen test images when encoded with neutral $y=\frac{1}{7}\mathbf{1}$ and decoded under each seen class prior.}
+\label{tab:part3_unseen_sse}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Unseen Class ($N=1{,}000$) & airplane & automobile & bird & cat & deer & dog & frog \\
+\midrule
+\textbf{horse} & 56.19 & 52.23 & 48.82 & 48.97 & 50.15 & \textbf{48.61} & 53.28 \\
+\textbf{ship}  & 42.72 & 38.79 & 36.35 & \textbf{35.73} & 37.54 & 36.48 & 41.11 \\
+\textbf{truck} & 63.72 & 57.34 & 56.63 & \textbf{55.79} & 58.28 & 56.09 & 60.88 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{part3_cvae_morph_and_unseen.png}
+\caption{Disentangled morphing strips separating class interpolation and style interpolation (top three rows), followed by unseen-class structural projections (\texttt{horse}, \texttt{ship}, \texttt{truck}) across all seven seen priors and the mean SSE matrix over $N=3{,}000$ unseen images (bottom).}
+\label{fig:part3_morph_unseen}
+\end{figure}
+
+Two clear lessons emerge from Part~III:
+\begin{enumerate}
+  \item \textbf{Information imbalance between $z$ and $y$:} Even after shrinking $z$ to $24$ dimensions, \texttt{val\_kl = 38.13} nats encodes nearly $20\times$ more information than a 7-class categorical condition ($\log 7 \approx 1.95$ nats). That explains why $z$ retains pose-coupled shape geometry (leaving the linear class probe at $30.34\%$ rather than $14.3\%$) and why conditional sample consistency reached $22.00\%$ rather than $60\%+$. Achieving stronger controllable edits would require multi-scale FiLM conditioning across every decoder block or adversarial mutual-information penalties on $z$.
+  \item \textbf{Why pixel SSE favors neutral priors during unseen projection:} For \texttt{horse}, the closest structural prior is \texttt{dog} ($\text{SSE}=48.61$), visually yielding a crisp white four-legged silhouette on grass. For \texttt{ship} and \texttt{truck}, however, neutral low-contrast priors (\texttt{cat} and \texttt{dog}, $35.73$ / $55.79$) slightly beat \texttt{automobile} ($38.79$ / $57.34$) and clearly beat \texttt{airplane} ($42.72$ / $63.72$) because \texttt{airplane} imposes strong blue-sky and diagonal-wing assumptions that penalize pixel SSE whenever background colors differ. Pixel-wise SSE therefore measures low-contrast background compatibility rather than pure semantic similarity.
+\end{enumerate}
+
+% ==============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+Across all experiments on CIFAR-10, we observed a clear practical contrast between deterministic and variational representation learning. The Vanilla AE excelled at pixel-level memorization ($13.07$ SSE), preserving sharper object edges than the $\beta=1.0$ VAE ($48.30$ SSE), yet its latent space contained unmapped holes that decoded standard normal draws into noise and produced double-exposure ghosts during linear interpolation. Regularizing the latent distribution toward $\mathcal{N}(0, I)$ with KL warm-up sacrificed high-frequency pixel sharpness, yet yielded coherent prior samples, interpretable 1D latent axes, smoother interpolations, and superior held-out zero-shot transfer ($62.37\%$ vs.\ $58.50\%$). Extending the framework in Part~III to a Conditional VAE demonstrated how explicit class conditioning shifts class information out of $z$ ($48.69\% \to 30.34\%$ linear probe accuracy) while exposing the real-world difficulty of balancing high-capacity continuous latents against low-entropy categorical labels.
+
+% ==============================================================================
+\begin{thebibliography}{9}
+
+\bibitem{krizhevsky2009cifar}
+A.~Krizhevsky, ``Learning Multiple Layers of Features from Tiny Images,'' Technical Report, University of Toronto, 2009. \url{https://www.cs.toronto.edu/~kriz/cifar.html}
+
+\bibitem{kingma2014auto}
+D.~P. Kingma and M.~Welling, ``Auto-Encoding Variational Bayes,'' in \emph{Proceedings of the International Conference on Learning Representations (ICLR)}, 2014 (arXiv:1312.6114). \url{https://arxiv.org/abs/1312.6114}
+
+\bibitem{bowman2016generating}
+S.~R. Bowman, L.~Vilnis, O.~Vinyals, A.~M. Dai, R.~J{\'o}zefowicz, and S.~Bengio, ``Generating Sentences from a Continuous Space,'' in \emph{Proceedings of the SIGNLL Conference on Computational Natural Language Learning (CoNLL)}, 2016 (arXiv:1511.06349). \url{https://arxiv.org/abs/1511.06349}
+
+\bibitem{higgins2017beta}
+I.~Higgins, L.~Matthey, A.~Pal, C.~Burgess, X.~Glorot, M.~Botvinick, S.~Mohamed, and A.~Lerchner, ``$\beta$-VAE: Learning Basic Visual Concepts with a Constrained Variational Framework,'' in \emph{Proceedings of the International Conference on Learning Representations (ICLR)}, 2017.
+
+\bibitem{rombach2022ldm}
+R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser, and B.~Ommer, ``High-Resolution Image Synthesis with Latent Diffusion Models,'' in \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, 2022, pp.~10684--10695.
+
+\bibitem{compvis_ldm_repo}
+CompVis, ``Latent Diffusion Models --- Official Repository and AutoencoderKL Configurations (\texttt{autoencoder\_kl\_32x32x4.yaml}, \texttt{64x64x3.yaml}),'' GitHub, 2022. \url{https://github.com/CompVis/latent-diffusion}
+
+\bibitem{diffusers_autoencoderkl}
+Hugging Face, ``\texttt{AutoencoderKL} Documentation --- \texttt{diffusers} Library,'' Official Documentation. \url{https://huggingface.co/docs/diffusers/api/models/autoencoderkl}
+
+\end{thebibliography}
+
+\end{document}
